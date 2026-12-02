@@ -1,0 +1,14 @@
+[Unit]
+Description=Vote platform (docker compose up)
+Requires=docker.service
+After=docker.service network-online.target
+RequiresMountsFor=/var/lib/docker /srv/pgdata
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/vote
+ExecStart=/usr/bin/docker compose -p vote -f /opt/vote/compose.yaml up -d
+
+[Install]
+WantedBy=multi-user.target
