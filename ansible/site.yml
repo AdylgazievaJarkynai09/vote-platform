@@ -1,0 +1,211 @@
+---
+- name: Application server (app01)
+  hosts: app
+  become: true
+  vars:
+    backup_host_ip: 192.168.56.20
+    repo_root: "{{ playbook_dir }}/.."
+  tasks:
+    - name: Storage from Part A must be mounted before Docker is installed
+      ansible.builtin.assert:
+        that:
+          - item in (ansible_facts.mounts | map(attribute='mount') | list)
+        quiet: true
+        fail_msg: "{{ item }} is not mounted - run storage/storage-setup.sh first"
+      loop:
+        - /var/lib/docker
+        - /srv/pgdata
+
+    - name: Install packages
+      ansible.builtin.apt:
+        name:
+          - docker.io
+          - docker-compose-v2
+          - rsync
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Docker must wait for the data mounts
+      ansible.builtin.file:
+        path: /etc/systemd/system/docker.service.d
+        state: directory
+        mode: "0755"
+
+    - name: Docker drop-in with RequiresMountsFor
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/docker.service.d/mounts.conf
+        content: "[Unit]\nRequiresMountsFor=/var/lib/docker /srv/pgdata\n"
+        mode: "0644"
+      notify: Reload systemd
+
+    - name: Flush handlers (systemd reload)
+      ansible.builtin.meta: flush_handlers
+
+    - name: Docker enabled and running
+      ansible.builtin.systemd:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: backup01 in /etc/hosts
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '\sbackup01$'
+        line: "{{ backup_host_ip }} backup01"
+
+    - name: PostgreSQL data directory
+      ansible.builtin.file:
+        path: /srv/pgdata/data
+        state: directory
+        mode: "0700"
+
+    - name: Deployment directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /opt/vote
+        - /opt/vote/nginx
+
+    - name: compose.yaml
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/opt/vote/compose.yaml"
+        dest: /opt/vote/compose.yaml
+        mode: "0644"
+
+    - name: nginx config
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/opt/vote/nginx/default.conf"
+        dest: /opt/vote/nginx/default.conf
+        mode: "0644"
+      notify: Reload nginx
+
+    - name: Start the application
+      ansible.builtin.command:
+        cmd: docker compose -p vote -f /opt/vote/compose.yaml up -d --remove-orphans --wait --wait-timeout 240
+        chdir: /opt/vote
+      register: compose_up
+      changed_when: compose_up.stderr is search('(Started|Created|Recreated|Pulled)')
+
+    - name: Backup SSH key (no passphrase)
+      ansible.builtin.command:
+        cmd: ssh-keygen -t ed25519 -N "" -C root@app01 -f /root/.ssh/id_backup
+        creates: /root/.ssh/id_backup
+
+    - name: Backup and restore scripts
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/scripts/{{ item }}"
+        dest: "/usr/local/sbin/{{ item }}"
+        owner: root
+        group: root
+        mode: "0750"
+      loop:
+        - vote-backup.sh
+        - vote-restore.sh
+
+    - name: Log file
+      ansible.builtin.copy:
+        content: ""
+        dest: /var/log/vote-backup.log
+        force: false
+        owner: root
+        group: root
+        mode: "0640"
+
+    - name: Logrotate for backup logs
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/systemd/vote-backup.logrotate"
+        dest: /etc/logrotate.d/vote-backup
+        mode: "0644"
+
+    - name: systemd units
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/systemd/{{ item }}"
+        dest: "/etc/systemd/system/{{ item }}"
+        mode: "0644"
+      loop:
+        - vote.service
+        - vote-backup.service
+        - vote-backup.timer
+      notify: Reload systemd
+
+    - name: Flush handlers (systemd reload)
+      ansible.builtin.meta: flush_handlers
+
+    - name: Start vote on boot
+      ansible.builtin.systemd:
+        name: vote.service
+        enabled: true
+        state: started
+
+    - name: Backup timer enabled
+      ansible.builtin.systemd:
+        name: vote-backup.timer
+        enabled: true
+        state: started
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Reload nginx
+      ansible.builtin.command:
+        cmd: docker compose -p vote -f /opt/vote/compose.yaml exec -T nginx nginx -s reload
+      changed_when: true
+
+- name: Backup server (backup01)
+  hosts: backup
+  become: true
+  tasks:
+    - name: Install rsync (provides rrsync)
+      ansible.builtin.apt:
+        name: rsync
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: User vbackup with home /srv/backups
+      ansible.builtin.user:
+        name: vbackup
+        home: /srv/backups
+        shell: /bin/bash
+        create_home: true
+
+    - name: Backup directory
+      ansible.builtin.file:
+        path: /srv/backups/vote
+        state: directory
+        owner: vbackup
+        group: vbackup
+        mode: "0750"
+
+    - name: Read the public key of app01
+      ansible.builtin.slurp:
+        src: /root/.ssh/id_backup.pub
+      delegate_to: "{{ groups['app'][0] }}"
+      register: app_pubkey
+
+    - name: Restricted key (rsync only)
+      ansible.posix.authorized_key:
+        user: vbackup
+        key: "{{ app_pubkey.content | b64decode | trim }}"
+        key_options: 'command="/usr/bin/rrsync /srv/backups",restrict'
+
+    - name: Prune script
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../scripts/vote-prune.sh"
+        dest: /usr/local/sbin/vote-prune.sh
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Keep only 7 newest backups
+      ansible.builtin.cron:
+        name: vote-prune
+        user: vbackup
+        minute: "30"
+        hour: "3"
+        job: /usr/local/sbin/vote-prune.sh
