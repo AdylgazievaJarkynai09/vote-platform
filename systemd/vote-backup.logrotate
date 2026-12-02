@@ -1,0 +1,7 @@
+/var/log/vote-backup.log /var/log/vote-restore.log {
+    weekly
+    rotate 4
+    compress
+    missingok
+    notifempty
+}
