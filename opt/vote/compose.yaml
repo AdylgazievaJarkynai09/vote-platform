@@ -33,6 +33,9 @@ services:
   result:
     image: dockersamples/examplevotingapp_result
     restart: unless-stopped
+    environment:
+      OPTION_A: Linux
+      OPTION_B: Windows
     depends_on:
       db:
         condition: service_healthy
