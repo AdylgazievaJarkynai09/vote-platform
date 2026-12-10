@@ -5,8 +5,8 @@ Everything except the VMs and storage is automated with Ansible.
 
 | VM | IP | Role |
 |----|----|------|
-| app01 | 192.168.56.10 | nginx + vote + result + worker + redis + db |
-| backup01 | 192.168.56.20 | receives backups in `/srv/backups/vote/` |
+| app01 | 192.168.56.10 | nginx + vote + result + worker + redis + db  |
+| backup01 | 192.168.56.20 | receives backups in `/srv/backups/vote/`  |
 
 ## Структура репозитория
 
